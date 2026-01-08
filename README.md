@@ -48,6 +48,7 @@ src/
 ## 4. The Porting Journey: Dialog with Gemini
 
 This project is a case study in LLM-Assisted Legacy Code Migration. The development process involved a structured dialogue to "build up" the optimal context before writing a single line of code.
+
 Step 1: Concept & Strategy Alignment
 
     Q: "Compare FORTRAN vs. Rust variables and memory management."
