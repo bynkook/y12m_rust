@@ -1,0 +1,10 @@
+[package]
+name = "y12m_rust"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+thiserror="1.0"
+rayon="1.10"
+approx="0.5"
+criterion="0.5"
