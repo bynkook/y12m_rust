@@ -1,7 +1,6 @@
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
-use crate::types::{SolverError, SolverConfig, PivotStrategy, Permutation};
 use crate::analysis::SymbolicStructure;
+use crate::types::{Permutation, PivotStrategy, SolverConfig, SolverError};
+use std::collections::{BTreeMap, BTreeSet};
 
 // ============================================================================
 // Output Structure: LU Decomposition
@@ -35,269 +34,113 @@ pub struct LuDecomposition {
 }
 
 // ============================================================================
-// Internal Structures for Pivoting
-// ============================================================================
-
-/// A helper struct for the BinaryHeap to store (degree, row_index).
-/// We want a Min-Heap, so we implement Ord with reversed logic.
-#[derive(Eq, PartialEq)]
-struct PivotCandidate {
-    degree: usize,
-    row: usize,
-}
-
-impl Ord for PivotCandidate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Reverse ordering for Min-Heap: smaller degree has higher priority.
-        other.degree.cmp(&self.degree)
-            .then_with(|| other.row.cmp(&self.row)) // Stable tie-breaking
-    }
-}
-
-impl PartialOrd for PivotCandidate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-// ============================================================================
-// Factorization Logic
+// Sparse numerical elimination
 // ============================================================================
 
 impl SymbolicStructure {
-    /// Performs numerical factorization (Gaussian Elimination) with pivoting.
-    ///
-    /// # Replaces: y12mce.f
-    ///
-    /// # Key Improvements
-    /// - **BinaryHeap**: Uses a Min-Heap to find the row with minimum non-zeros in O(log N)
-    ///   instead of the O(N) linked-list scan in the legacy code.
-    /// - **Dynamic Memory**: Uses `Vec` for rows, eliminating the need for complex manual
-    ///   garbage collection and shifting logic found in Y12M.
-    /// - **Drop Tolerance**: Elements smaller than `config.drop_tolerance` are automatically pruned.
+    /// Maintain sorted, bidirectional active adjacency. Choose a minimum-degree
+    /// row and its largest magnitude entry, breaking ties by original index.
+    /// This is a row-degree heuristic, not a full Markowitz product search.
     pub fn factorize(self, config: &SolverConfig) -> Result<LuDecomposition, SolverError> {
         let n = self.nrows;
 
-        if !config.stability_factor.is_finite() || config.stability_factor < 1.0
-            || !config.growth_limit.is_finite() || config.growth_limit < 1.0
-            || !config.abs_pivot_tol.is_finite() || config.abs_pivot_tol < 0.0
-            || !config.drop_tolerance.is_finite() || config.drop_tolerance < 0.0 {
+        if !config.stability_factor.is_finite()
+            || config.stability_factor < 1.0
+            || !config.growth_limit.is_finite()
+            || config.growth_limit < 1.0
+            || !config.abs_pivot_tol.is_finite()
+            || config.abs_pivot_tol < 0.0
+            || !config.drop_tolerance.is_finite()
+            || config.drop_tolerance < 0.0
+        {
             return Err(SolverError::InvalidConfig);
         }
 
-        // 1. Initialize Dynamic Structures
-        // We convert the rigid CSR/CSC structure into a more flexible dynamic format (Vec<Vec>)
-        // because fill-ins will occur randomly during elimination.
-        let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-       
-        // Initial population from SymbolicStructure
-        // Note: The input `SymbolicStructure` separated topology from values,
-        // but for factorization, we merge them into adjacency lists.
-        for i in 0..n {
-            let start = self.row_ptr[i];
-            let end = self.row_ptr[i+1];
-            for k in start..end {
-                rows[i].push((self.csr_col_indices[k], self.csr_values[k]));
+        if config.pivot_strategy == PivotStrategy::DiagonalOnly {
+            return Err(SolverError::InvalidStateSequence);
+        }
+        let mut rows = vec![BTreeMap::new(); n];
+        let mut columns = vec![BTreeSet::new(); n];
+        let mut degrees = BTreeSet::new();
+        let mut max_a_val = 0.0_f64;
+        for (r, row) in rows.iter_mut().enumerate() {
+            for t in self.row_ptr[r]..self.row_ptr[r + 1] {
+                let c = self.csr_col_indices[t];
+                let v = self.csr_values[t];
+                if !v.is_finite() {
+                    return Err(SolverError::NonFinite);
+                }
+                if v != 0.0 {
+                    row.insert(c, v);
+                    columns[c].insert(r);
+                    max_a_val = max_a_val.max(v.abs());
+                }
             }
+            degrees.insert((row.len(), r));
         }
 
-        // Initialize permutations (Identity)
-        let mut p = (0..n).collect::<Vec<_>>();
-        let mut q = (0..n).collect::<Vec<_>>();
-
-        // Keep track of active parts of the matrix
-        let mut row_degree = vec![0; n];
-        let mut active_rows = vec![true; n];
-        let mut active_cols = vec![true; n]; // Effectively inverse Q
-
-        // Initialize Min-Heap for Markowitz search
-        let mut heap = BinaryHeap::new();
-        for i in 0..n {
-            row_degree[i] = rows[i].len();
-            heap.push(PivotCandidate { degree: row_degree[i], row: i });
-        }
-
-        // Structures for the result
-        let mut l_matrix: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-        let mut u_matrix: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-        let mut diag_pivots = vec![0.0; n];
-        let mut max_a_val = 0.0; // For stability check (AFLAG(6))
-
-        // Find initial max element for stability scaling
-        for row in &rows {
-            for &(_, val) in row {
-                let abs_v = val.abs();
-                if abs_v > max_a_val { max_a_val = abs_v; }
-            }
-        }
-
-        // ====================================================================
-        // Main Elimination Loop (k = 0 to N-1)
-        // ====================================================================
+        let mut p = Vec::with_capacity(n);
+        let mut q = Vec::with_capacity(n);
+        let mut l_matrix = vec![Vec::new(); n];
+        let mut u_matrix = Vec::with_capacity(n);
+        let mut diag_pivots = Vec::with_capacity(n);
         for k in 0..n {
-            // --- Step A: Pivot Selection ---
-            let mut pivot_row = usize::MAX;
-            let mut pivot_col = usize::MAX;
-            let mut pivot_val = 0.0;
-
-            if config.pivot_strategy == PivotStrategy::DiagonalOnly {
-                // Simple case: just take the diagonal if active
-                 // In a fully dynamic system with permutations, tracking the diagonal is tricky.
-                 // We simplified this branch. For now, let's assume Markowitz is the default.
-                 // (Real implementation would handle mapping).
-                 return Err(SolverError::InvalidStateSequence); // Placeholder for now
+            let (_, r) = degrees
+                .pop_first()
+                .ok_or(SolverError::InvalidStateSequence)?;
+            let mut row = std::mem::take(&mut rows[r]);
+            // The row maximum always satisfies the configured stability threshold.
+            let (&c, &pivot) = row
+                .iter()
+                .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()).then_with(|| b.0.cmp(a.0)))
+                .ok_or(SolverError::SingularMatrix {
+                    pivot_row: k,
+                    value: 0.0,
+                })?;
+            if pivot.abs() / max_a_val < config.abs_pivot_tol {
+                return Err(SolverError::SingularMatrix {
+                    pivot_row: k,
+                    value: pivot,
+                });
             }
-           
-            // Markowitz Strategy (Default)
-            // Pop from heap until we find an active row
-            while let Some(candidate) = heap.pop() {
-                if active_rows[candidate.row] {
-                    // This is the row with minimum degree.
-                    // Now find the best element in this row (Max value for stability).
-                    let r = candidate.row;
-                    let mut best_val: f64 = 0.0;
-                    let mut best_col = usize::MAX;
-                    let mut max_row_val: f64 = 0.0;
+            p.push(r);
+            q.push(c);
+            diag_pivots.push(pivot);
+            for &j in row.keys() {
+                columns[j].remove(&r);
+            }
+            row.remove(&c);
+            let upper: Vec<_> = row.into_iter().collect();
 
-                    // 1. Find max element in row for stability check
-                    for &(_, val) in &rows[r] {
-                        if val.abs() > max_row_val { max_row_val = val.abs(); }
-                    }
-
-                    // 2. Select Pivot satisfying stability criterion
-                    let stability_limit = max_row_val / config.stability_factor;
-                   
-                    for &(c, val) in &rows[r] {
-                        if active_cols[c] && val.abs() >= stability_limit {
-                            // Pick the first one that satisfies the condition (or optimize for column degree too)
-                            // Here we pick the largest value for simplicity
-                            if val.abs() > best_val.abs() {
-                                best_val = val;
-                                best_col = c;
-                            }
+            // Consume only the pivot column. Keep both directions in sync on
+            // every fill and exact cancellation, including degree changes.
+            for i in std::mem::take(&mut columns[c]) {
+                let target = &mut rows[i];
+                degrees.remove(&(target.len(), i));
+                let factor = target.remove(&c).ok_or(SolverError::InvalidStateSequence)? / pivot;
+                if !factor.is_finite() || factor == 0.0 {
+                    return Err(SolverError::UnstableComputations {
+                        growth_factor: f64::INFINITY,
+                    });
+                }
+                l_matrix[i].push((k, factor));
+                for &(j, u) in &upper {
+                    let old = target.get(&j).copied();
+                    let value = old.unwrap_or(0.0) - factor * u;
+                    check_growth(value, max_a_val, config)?;
+                    if value == 0.0 {
+                        target.remove(&j);
+                        columns[j].remove(&i);
+                    } else if old.is_some() || value.abs() > config.drop_tolerance {
+                        target.insert(j, value);
+                        if old.is_none() {
+                            columns[j].insert(i);
                         }
                     }
-
-                    if best_col != usize::MAX {
-                        pivot_row = r;
-                        pivot_col = best_col;
-                        pivot_val = best_val;
-                        break; // Found our pivot!
-                    }
                 }
+                degrees.insert((target.len(), i));
             }
-
-            // Check for failure to find pivot
-            if pivot_row == usize::MAX {
-                return Err(SolverError::SingularMatrix { pivot_row: k, value: 0.0 });
-            }
-            if pivot_val.abs() / max_a_val < config.abs_pivot_tol {
-                return Err(SolverError::SingularMatrix { pivot_row: k, value: pivot_val });
-            }
-
-            // Record Pivot
-            diag_pivots[k] = pivot_val;
-           
-            // Update Permutations (Swap k with pivot_row/col logic if we were using array-based swap)
-            // But here we are building L/U row by row. We just map logical k to physical indices.
-            // Simplified: We just store the order in P/Q vectors.
-            p[k] = pivot_row;
-            q[k] = pivot_col;
-
-            active_rows[pivot_row] = false;
-            active_cols[pivot_col] = false;
-
-            // --- Step B: Elimination (The Hot Loop) ---
-           
-            // Move pivot row data to U matrix
-            // Separate pivot element from the rest of the row
-            let mut current_row_vec = Vec::new();
-            std::mem::swap(&mut current_row_vec, &mut rows[pivot_row]);
-           
-            for (c, val) in current_row_vec {
-                if c == pivot_col {
-                    continue; // Diagonal is stored separately
-                }
-                if active_cols[c] { // Only store parts in the active submatrix
-                     u_matrix[k].push((c, val));
-                }
-            }
-
-            // Eliminate column `pivot_col` from other active rows
-            // In a fully efficient CSC structure, we would iterate down the column.
-            // Since we have Vec<Vec> (Row-based), we have to scan active rows.
-            // Optimization Note: To make this O(Degree), we would need the CSC links from `SymbolicStructure`.
-            // For this implementation step, we iterate rows to demonstrate logic, but mark for optimization.
-           
-            // NOTE: In a production code, we use `csc_row_indices` from Step 2 to only visit relevant rows.
-            // Let's assume we use a simplified scan for clarity here, or use the CSC if available.
-            // For correctness, we scan.
-           
-            for r in 0..n {
-                if !active_rows[r] { continue; }
-
-                // Find if this row has an element in `pivot_col`
-                let mut col_idx_in_row = usize::MAX;
-                let mut factor = 0.0;
-               
-                // SAFETY: Hot loop search
-                for (idx, &(c, val)) in rows[r].iter().enumerate() {
-                    if c == pivot_col {
-                        col_idx_in_row = idx;
-                        factor = val / pivot_val;
-                        break;
-                    }
-                }
-
-                if col_idx_in_row != usize::MAX {
-                    // Compute Multiplier l_ik
-                    if !factor.is_finite() { return Err(SolverError::NonFinite); }
-                    if factor != 0.0 {
-                        l_matrix[r].push((k, factor));
-                       
-                        // Row Operation: Row[r] = Row[r] - factor * Row[pivot]
-                        // We need to merge `u_matrix[k]` into `rows[r]`.
-                        // This is the "Scatter/Gather" or "Merge" operation.
-                       
-                        // Remove the column element from current row
-                        rows[r].swap_remove(col_idx_in_row);
-
-                        // Merge U row (Symbolic Fill-in)
-                        // Use a temporary dense vector or hash map for O(1) lookups if rows are dense.
-                        // For sparse, a linear merge is okay.
-                        for &(uc, uval) in &u_matrix[k] {
-                            let update_val = -factor * uval;
-                            if !update_val.is_finite() { return Err(SolverError::NonFinite); }
-                           
-                            // Find if `uc` exists in `rows[r]`
-                            // Optimization: In real code, rows[r] should be sorted to allow binary search.
-                            let mut found = false;
-                            for item in &mut rows[r] {
-                                if item.0 == uc {
-                                    item.1 += update_val;
-                                    check_growth(item.1, max_a_val, config)?;
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            if !found {
-                                // Fill-in!
-                                if update_val.abs() > config.drop_tolerance {
-                                    check_growth(update_val, max_a_val, config)?;
-                                    rows[r].push((uc, update_val));
-                                    // Update degrees for heap
-                                    row_degree[r] += 1;
-                                    // Note: Heap update is expensive. Lazy update or Re-push is better.
-                                    heap.push(PivotCandidate { degree: row_degree[r], row: r });
-                                }
-                            }
-                        }
-                    } else {
-                        // Remove an exact zero
-                        rows[r].swap_remove(col_idx_in_row);
-                    }
-                }
-            }
+            u_matrix.push(upper);
         }
 
         // Elimination needs original column IDs for sparse row updates. Only
@@ -313,11 +156,15 @@ impl SymbolicStructure {
 
         // Multipliers were appended by original row, with pivot columns.
         // Move each row buffer once, leaving its column indices unchanged.
-        let l_matrix = p.iter().enumerate().map(|(i, &r)| {
-            let row = std::mem::take(&mut l_matrix[r]);
-            debug_assert!(row.iter().all(|&(col, _)| col < i));
-            row
-        }).collect();
+        let l_matrix = p
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| {
+                let row = std::mem::take(&mut l_matrix[r]);
+                debug_assert!(row.iter().all(|&(col, _)| col < i));
+                row
+            })
+            .collect();
 
         Ok(LuDecomposition {
             nrows: n,
@@ -332,7 +179,9 @@ impl SymbolicStructure {
 }
 
 fn check_growth(value: f64, initial: f64, config: &SolverConfig) -> Result<(), SolverError> {
-    if !value.is_finite() { return Err(SolverError::NonFinite); }
+    if !value.is_finite() {
+        return Err(SolverError::NonFinite);
+    }
     let growth_factor = value.abs() / initial;
     if growth_factor > config.growth_limit {
         return Err(SolverError::UnstableComputations { growth_factor });
