@@ -9,10 +9,6 @@ impl LuDecomposition {
     /// refinement solver (equivalent to Y12MFE) based on the presence of
     /// `original_matrix`.
     ///
-    /// # Equivalence to FORTRAN
-    /// - Passing `original_matrix: None` -> Behaves exactly like `Y12MDE`.
-    /// - Passing `original_matrix: Some(...)` -> Behaves exactly like `Y12MFE`.
-    ///
     /// # Efficiency
     /// The logic is split into `solve_basic` and `perform_refinement` to avoid
     /// code duplication. This mirrors the FORTRAN design where `Y12MFE` calls `Y12MDE`.
@@ -28,6 +24,14 @@ impl LuDecomposition {
         // 1. Validation
         if rhs.len() != n {
             return Err(SolverError::InvalidProblemSize(rhs.len()));
+        }
+
+        if !rhs.iter().all(|v| v.is_finite()) { return Err(SolverError::NonFinite); }
+        if let Some(a) = original_matrix {
+            if a.nrows != n || a.ncols != n || a.entries.iter().any(|e| e.row >= n || e.col >= n) {
+                return Err(SolverError::DimensionMismatch);
+            }
+            if a.entries.iter().any(|e| !e.val.is_finite()) { return Err(SolverError::NonFinite); }
         }
 
         // 2. Prepare for Refinement (if requested)
@@ -91,6 +95,7 @@ impl LuDecomposition {
             rhs[i] = (rhs[i] - sum) / pivot;
         }
 
+        if !rhs.iter().all(|v| v.is_finite()) { return Err(SolverError::NonFinite); }
         // Scatter the solution back to original coordinates: x[q[i]] = y[i].
         self.perm_cols.apply_to_slice(rhs);
 
@@ -109,59 +114,31 @@ impl LuDecomposition {
         config: &SolverConfig,
     ) -> Result<(), SolverError> {
         let n = self.nrows;
-        let mut r = vec![0.0; n];  // Residual vector
-        let mut dx = vec![0.0; n]; // Correction vector
-
-        for step in 0..config.max_refinement_steps {
-            // 1. Compute Residual: r = b - A * x
-            // CRITICAL: Must use the *Original* matrix and f64 accumulation.
-            // This loop corresponds to the residual loop in Y12MFE.
-           
-            // Reset r to b
+        let mut r = vec![0.0; n];
+        let mut scale = vec![0.0; n];
+        // Rowwise backward error. The existing relative target is now
+        // dimensionless. Check once more after the last allowed correction.
+        for step in 0..=config.max_refinement_steps {
             r.copy_from_slice(b_original);
-
-            // Subtract A*x using Triplet format (O(NNZ) complexity)
-            // Even if unsorted, the accumulation is mathematically correct.
-            for entry in &raw_mat.entries {
-                let r_idx = entry.row;
-                let c_idx = entry.col;
-                let val = entry.val;
-
-                if r_idx < n && c_idx < n {
-                    // r[row] -= val * x[col]
-                    // This mirrors FORTRAN's accumulation logic.
-                    r[r_idx] -= val * x[c_idx];
-                }
+            for (s, b) in scale.iter_mut().zip(b_original) { *s = b.abs(); }
+            for e in &raw_mat.entries {
+                let ax = e.val * x[e.col];
+                r[e.row] -= ax;
+                scale[e.row] += ax.abs();
             }
-
-            // 2. Check Convergence (Infinity Norm)
-            let norm_r = r.iter().fold(0.0f64, |max, v| max.max(v.abs()));
-            let norm_x = x.iter().fold(0.0f64, |max, v| max.max(v.abs()));
-
-            // Convergence criteria: Relative residual is very small
-            if norm_r <= 1e-14 * norm_x + 1e-20 {
-                return Ok(()); // Converged successfully
+            if r.iter().chain(&scale).any(|v| !v.is_finite()) {
+                return Err(SolverError::NonFinite);
             }
-
-            // 3. Solve for Correction: A * dx = r
-            // Reuse the cached LU factors via solve_basic.
-            // This is exactly `CALL Y12MDE` inside the FORTRAN loop.
-            dx.copy_from_slice(&r);
-            self.solve_basic(&mut dx)?;
-
-            // 4. Update Solution: x = x + dx
-            let mut max_correction: f64 = 0.0;
-            for i in 0..n {
-                x[i] += dx[i];
-                max_correction = max_correction.max(dx[i].abs());
+            if r.iter().zip(&scale).all(|(v, s)| v.abs() <= 1e-14 * s) {
+                return Ok(());
             }
-
-            // Divergence Safeguard
-            if step > 2 && max_correction > norm_x {
-                return Err(SolverError::RefinementDiverged);
+            if step == config.max_refinement_steps { break; }
+            self.solve_basic(&mut r)?;
+            for (xi, delta) in x.iter_mut().zip(&r) {
+                *xi += delta;
+                if !xi.is_finite() { return Err(SolverError::NonFinite); }
             }
         }
-
-        Ok(())
+        Err(SolverError::RefinementDiverged)
     }
 }

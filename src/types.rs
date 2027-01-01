@@ -27,8 +27,8 @@ pub struct SolverConfig {
     pub stability_factor: f64,
 
     /// Drop tolerance.
-    /// Elements smaller than this (in absolute value) are removed during factorization.
-    /// Maps to `AFLAG(2)`. Recommended: 1.0e-12.
+    /// Absolute threshold for new fill only. Multipliers are always retained.
+    /// Zero (default) disables approximate dropping.
     pub drop_tolerance: f64,
 
     /// Growth limit factor.
@@ -54,7 +54,7 @@ impl Default for SolverConfig {
     fn default() -> Self {
         Self {
             stability_factor: 16.0, // Conservative default from Y12MA
-            drop_tolerance: 1.0e-12, // High precision default
+            drop_tolerance: 0.0, // Full LU
             growth_limit: 1.0e6,
             abs_pivot_tol: 1.0e-12,
             pivot_strategy: PivotStrategy::Markowitz,
@@ -71,6 +71,9 @@ impl Default for SolverConfig {
 /// Maps `IFAIL` codes from the legacy documentation to meaningful variants.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SolverError {
+    NonFinite,
+    InvalidConfig,
+    DimensionMismatch,
     /// Matrix dimension N < 2. (Maps to IFAIL=12)
     InvalidProblemSize(usize),
 
@@ -110,6 +113,9 @@ pub enum SolverError {
 impl fmt::Display for SolverError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            SolverError::NonFinite => write!(f, "Non-finite input or arithmetic result"),
+            SolverError::InvalidConfig => write!(f, "Invalid pivoting or tolerance configuration"),
+            SolverError::DimensionMismatch => write!(f, "Expected matching square dimensions and indices"),
             SolverError::InvalidProblemSize(n) => write!(f, "Invalid problem size: N={} (must be >= 2)", n),
             SolverError::EmptyMatrix => write!(f, "Matrix contains no non-zero elements"),
             SolverError::InvalidStateSequence => write!(f, "Invalid method call sequence"),

@@ -72,6 +72,7 @@ impl RawMatrix {
     /// - **Validation:** Checks for duplicate entries and invalid indices.
     pub fn analyze(self, _config: &SolverConfig) -> Result<SymbolicStructure, SolverError> {
         let n = self.nrows;
+        if self.ncols != n { return Err(SolverError::DimensionMismatch); }
         let z = self.entries.len();
 
         // 1. Basic Validation (Maps to IFAIL=12, 13)
@@ -93,6 +94,7 @@ impl RawMatrix {
         // (Assuming the Input might come from a Fortran-like source, but our API docs say 0-based.
         //  We'll enforce bounds checking here.)
         for entry in &entries {
+            if !entry.val.is_finite() { return Err(SolverError::NonFinite); }
             if entry.row >= n || entry.col >= n {
                 // Map to IFAIL=24, 25
                 return Err(SolverError::InvalidProblemSize(n)); // Or a more specific BoundsError
