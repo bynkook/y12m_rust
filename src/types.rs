@@ -12,7 +12,7 @@ pub enum PivotStrategy {
     /// No pivoting. Use diagonal elements only. (IFLAG(3) = 0 or 2)
     /// Warning: Can be unstable for general matrices.
     DiagonalOnly,
-    /// General pivoting (Markowitz strategy). (IFLAG(3) = 1)
+    /// Minimum row degree with row-maximum pivoting (legacy option name). (IFLAG(3) = 1)
     /// Recommended for general sparse matrices.
     Markowitz,
 }
