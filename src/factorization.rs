@@ -7,7 +7,8 @@ use crate::analysis::SymbolicStructure;
 // Output Structure: LU Decomposition
 // ============================================================================
 
-/// Represents the factored form of the sparse matrix A = P * L * U * Q.
+/// In pivot coordinates, A[p[i], q[j]] = (L * U)[i,j] up to rounding and dropping.
+/// Both public permutations map pivot position to original index.
 #[derive(Debug, Clone)]
 pub struct LuDecomposition {
     pub nrows: usize,
@@ -20,16 +21,16 @@ pub struct LuDecomposition {
 
     /// Upper triangular matrix U (stored in CSR-like vector of vectors).
     /// Each inner vector stores (col_index, value).
-    /// Note: Diagonal of U is stored explicitly here or in `diag_pivots`.
+    /// The diagonal is stored separately in `diag_pivots`.
     pub u_matrix: Vec<Vec<(usize, f64)>>,
 
     /// Diagonal elements of U (the pivots).
     pub diag_pivots: Vec<f64>,
 
-    /// Row permutation P.
+    /// p[k] is the original row selected at pivot k.
     pub perm_rows: Permutation,
 
-    /// Column permutation Q.
+    /// q[k] is the original column selected at pivot k.
     pub perm_cols: Permutation,
 }
 
@@ -288,6 +289,25 @@ impl SymbolicStructure {
             }
         }
 
+        // Elimination needs original column IDs for sparse row updates. Only
+        // now is the complete original-column -> pivot-position map available.
+        let perm_cols = Permutation::new(q);
+        let col_position = perm_cols.inverse();
+        for (i, row) in u_matrix.iter_mut().enumerate() {
+            for (col, _) in row {
+                *col = col_position.indices[*col];
+                debug_assert!(*col > i);
+            }
+        }
+
+        // Multipliers were appended by original row, with pivot columns.
+        // Move each row buffer once, leaving its column indices unchanged.
+        let l_matrix = p.iter().enumerate().map(|(i, &r)| {
+            let row = std::mem::take(&mut l_matrix[r]);
+            debug_assert!(row.iter().all(|&(col, _)| col < i));
+            row
+        }).collect();
+
         Ok(LuDecomposition {
             nrows: n,
             ncols: n,
@@ -295,7 +315,7 @@ impl SymbolicStructure {
             u_matrix,
             diag_pivots,
             perm_rows: Permutation::new(p),
-            perm_cols: Permutation::new(q),
+            perm_cols,
         })
     }
 }
