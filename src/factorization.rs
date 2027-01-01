@@ -78,6 +78,13 @@ impl SymbolicStructure {
     pub fn factorize(self, config: &SolverConfig) -> Result<LuDecomposition, SolverError> {
         let n = self.nrows;
 
+        if !config.stability_factor.is_finite() || config.stability_factor < 1.0
+            || !config.growth_limit.is_finite() || config.growth_limit < 1.0
+            || !config.abs_pivot_tol.is_finite() || config.abs_pivot_tol < 0.0
+            || !config.drop_tolerance.is_finite() || config.drop_tolerance < 0.0 {
+            return Err(SolverError::InvalidConfig);
+        }
+
         // 1. Initialize Dynamic Structures
         // We convert the rigid CSR/CSC structure into a more flexible dynamic format (Vec<Vec>)
         // because fill-ins will occur randomly during elimination.
@@ -184,7 +191,7 @@ impl SymbolicStructure {
             if pivot_row == usize::MAX {
                 return Err(SolverError::SingularMatrix { pivot_row: k, value: 0.0 });
             }
-            if pivot_val.abs() < config.drop_tolerance {
+            if pivot_val.abs() / max_a_val < config.abs_pivot_tol {
                 return Err(SolverError::SingularMatrix { pivot_row: k, value: pivot_val });
             }
 
@@ -244,7 +251,8 @@ impl SymbolicStructure {
 
                 if col_idx_in_row != usize::MAX {
                     // Compute Multiplier l_ik
-                    if factor.abs() > config.drop_tolerance {
+                    if !factor.is_finite() { return Err(SolverError::NonFinite); }
+                    if factor != 0.0 {
                         l_matrix[r].push((k, factor));
                        
                         // Row Operation: Row[r] = Row[r] - factor * Row[pivot]
@@ -259,6 +267,7 @@ impl SymbolicStructure {
                         // For sparse, a linear merge is okay.
                         for &(uc, uval) in &u_matrix[k] {
                             let update_val = -factor * uval;
+                            if !update_val.is_finite() { return Err(SolverError::NonFinite); }
                            
                             // Find if `uc` exists in `rows[r]`
                             // Optimization: In real code, rows[r] should be sorted to allow binary search.
@@ -266,6 +275,7 @@ impl SymbolicStructure {
                             for item in &mut rows[r] {
                                 if item.0 == uc {
                                     item.1 += update_val;
+                                    check_growth(item.1, max_a_val, config)?;
                                     found = true;
                                     break;
                                 }
@@ -273,6 +283,7 @@ impl SymbolicStructure {
                             if !found {
                                 // Fill-in!
                                 if update_val.abs() > config.drop_tolerance {
+                                    check_growth(update_val, max_a_val, config)?;
                                     rows[r].push((uc, update_val));
                                     // Update degrees for heap
                                     row_degree[r] += 1;
@@ -282,7 +293,7 @@ impl SymbolicStructure {
                             }
                         }
                     } else {
-                        // Just remove small element (Drop tolerance)
+                        // Remove an exact zero
                         rows[r].swap_remove(col_idx_in_row);
                     }
                 }
@@ -318,4 +329,13 @@ impl SymbolicStructure {
             perm_cols,
         })
     }
+}
+
+fn check_growth(value: f64, initial: f64, config: &SolverConfig) -> Result<(), SolverError> {
+    if !value.is_finite() { return Err(SolverError::NonFinite); }
+    let growth_factor = value.abs() / initial;
+    if growth_factor > config.growth_limit {
+        return Err(SolverError::UnstableComputations { growth_factor });
+    }
+    Ok(())
 }
