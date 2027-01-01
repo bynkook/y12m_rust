@@ -1,0 +1,25 @@
+name: Rust numerical validation
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  numerical-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Inspect toolchain
+        run: rustc --version --verbose
+      - name: Debug regression tests
+        run: cargo test --locked --all-targets
+      - name: Optimized regression tests
+        run: cargo test --release --locked --all-targets
+      - name: Exercise benchmark on synthetic FEM inputs
+        env:
+          REPS: "1"
+        run: cargo run --release --locked --example fem_bench
