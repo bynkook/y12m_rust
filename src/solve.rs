@@ -60,63 +60,39 @@ impl LuDecomposition {
     fn solve_basic(&self, rhs: &mut [f64]) -> Result<(), SolverError> {
         let n = self.nrows;
 
-        // --- Step A: Apply Row Permutation (P) ---
-        // b' = P * b
-        self.perm_rows.apply_to_slice(rhs);
+        // p and q map pivot positions to original indices. Gather b[p[i]].
+        self.perm_rows.apply_inverse_to_slice(rhs);
 
-        // --- Step B: Forward Substitution ---
-        // Solve L * z = b'
-        // L is unit lower triangular.
+        // Unit lower triangular solve in pivot order. Factors have public
+        // fields, so never use unchecked indices supplied by a caller.
         for i in 0..n {
-            // Safety Check: Guaranteed by factorization logic
-            assert!(i < self.l_matrix.len());
-           
-            let row_vec = &self.l_matrix[i];
-            let mut sum: f64 = 0.0;
-
-            // SAFETY: `l_matrix` column indices are strictly < i.
-            // Using `get_unchecked` provides C/Fortran-like performance.
-            unsafe {
-                for &(col, val) in row_vec {
-                    let prev_val = *rhs.get_unchecked(col);
-                    sum += val * prev_val;
+            let mut sum = 0.0;
+            for &(col, val) in &self.l_matrix[i] {
+                if col >= i {
+                    return Err(SolverError::InvalidStateSequence);
                 }
-               
-                let b_val = rhs.get_unchecked_mut(i);
-                *b_val -= sum;
+                sum += val * rhs[col];
             }
+            rhs[i] -= sum;
         }
 
-        // --- Step C: Back Substitution ---
-        // Solve U * y = z
-        // U has explicit diagonal pivots.
         for i in (0..n).rev() {
-            assert!(i < self.u_matrix.len());
-           
-            let row_vec = &self.u_matrix[i];
             let pivot = self.diag_pivots[i];
-
             if pivot == 0.0 {
                 return Err(SolverError::SingularMatrix { pivot_row: i, value: 0.0 });
             }
-
-            let mut sum: f64 = 0.0;
-
-            // SAFETY: `u_matrix` column indices are strictly > i.
-            unsafe {
-                for &(col, val) in row_vec {
-                    let prev_val = *rhs.get_unchecked(col);
-                    sum += val * prev_val;
+            let mut sum = 0.0;
+            for &(col, val) in &self.u_matrix[i] {
+                if col <= i || col >= n {
+                    return Err(SolverError::InvalidStateSequence);
                 }
-
-                let b_val = rhs.get_unchecked_mut(i);
-                *b_val = (*b_val - sum) / pivot;
+                sum += val * rhs[col];
             }
+            rhs[i] = (rhs[i] - sum) / pivot;
         }
 
-        // --- Step D: Apply Column Permutation (Q) ---
-        // x = Q^T * y (Inverse Permutation)
-        self.perm_cols.apply_inverse_to_slice(rhs);
+        // Scatter the solution back to original coordinates: x[q[i]] = y[i].
+        self.perm_cols.apply_to_slice(rhs);
 
         Ok(())
     }

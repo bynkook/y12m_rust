@@ -174,8 +174,9 @@ impl RawMatrix {
 // ============================================================================
 
 /// Represents a permutation vector for row (P) or column (Q) swaps.
-/// `indices[i] = k` means the i-th element moves to position k (or vice-versa depending on convention).
-/// Here, we follow the convention: `new_pos = indices[old_pos]`.
+/// `apply_to_slice` scatters: out[indices[i]] = in[i].
+/// `apply_inverse_to_slice` gathers: out[i] = in[indices[i]].
+/// LU stores indices[pivot_position] = original_index for both axes.
 #[derive(Debug, Clone)]
 pub struct Permutation {
     /// The permutation mapping.
